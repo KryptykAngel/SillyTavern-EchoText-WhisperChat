@@ -123,6 +123,8 @@
     let _onGroupUpdated = null;
     let _onGroupMemberDrafted = null;
     let _onGroupWrapperFinished = null;
+    let _onGenerationStarted = null;
+    let _onGenerationFinished = null;
     // Keys for the SillyTavern extension prompts used by WhisperChat.
     const WHISPER_INJECT_KEY = 'echotext_whisper_reverse';
     const WHISPER_SCENE_KEY = 'echotext_whisper_scene';
@@ -146,6 +148,9 @@
             groupCtx: 'Recent conversation from the group chat you belong to (you can sense this even in private chat):',
             reverse: (name) => `[You (${name}) have had a private conversation with the user and remember it (the others do not know):`,
             scene: 'DIRECTOR INSTRUCTION · OOC · HIGHEST PRIORITY · MUST FOLLOW:',
+            reverseSide: (name, who, mainUser) => `[You (${name}) recently had a separate, private conversation with ${who}. ${mainUser} did not witness it. You remember it fully and can act on it:`,
+            menuSpeakAs: 'Speak As',
+            speakAsTitle: 'Speak As',
         },
         zh: {
             menuScene: '下一幕指令',
@@ -157,6 +162,9 @@
             groupCtx: '以下是你所在的群聊最近的对话（你在私信中也可以感知到这些）：',
             reverse: (name) => `[你（${name}）和用户之间有过私下对话，你记得这些内容（其他人不知道）：`,
             scene: '导演指令 · OOC · 最高优先级 · 必须遵守：',
+            reverseSide: (name, who, mainUser) => `[你（${name}）最近和${who}有过一次单独的私下对话，${mainUser}并不知情。你完全记得这些内容，并可以据此行动：`,
+            menuSpeakAs: '扮演身份',
+            speakAsTitle: '扮演身份',
         },
     };
 
@@ -1665,6 +1673,7 @@
             jQuery('#et-overflow-context').hide();
             jQuery('#et-overflow-scene').show();
             updateSceneDirectiveBadge();
+            jQuery('#et-overflow-speakas').hide(); // Speak As is per-character, not for combined mode
             const history = getChatHistory();
             renderMessages(history);
             return;
@@ -1681,7 +1690,7 @@
         jQuery('#et-panel').toggleClass('et-panel-no-char', !hasChar);
         jQuery('#et-char-name').html(`${escapeHtml(hasChar ? charName : 'Choose A Character')}<i class="fa-solid fa-chevron-down et-char-name-caret" aria-hidden="true"></i>`);
         jQuery('#et-char-avatar-wrap').replaceWith(buildAvatarHtml(charName, '', 'et-char-avatar-wrap'));
-        jQuery('#et-input').attr('placeholder', hasChar ? `Text ${charName}...` : 'Text a character...').prop('disabled', !hasChar);
+        jQuery('#et-input').attr('placeholder', hasChar ? getDmInputPlaceholder(charName) : 'Text a character...').prop('disabled', !hasChar);
         jQuery('#et-send-btn').prop('disabled', !hasChar);
         jQuery('#et-emotion-indicator').toggleClass('et-emotion-indicator-hidden', !emotionEnabled);
 
@@ -1700,6 +1709,8 @@
         // Scene Direction is a group-only feature (drives the next scene transition)
         jQuery('#et-overflow-scene').toggle(!!inGroup);
         if (inGroup) updateSceneDirectiveBadge();
+        jQuery('#et-overflow-speakas').toggle(hasChar);
+        updateSpeakAsBadge();
 
         const history = getChatHistory();
         renderMessages(history);
@@ -2209,8 +2220,18 @@
         // ── 1. IDENTITY ─────────────────────────────────────────────────────────
         let prompt = getPrompt('promptSystemBase');
 
+        // Speak As: the player is talking to this character AS someone else (e.g. an NPC),
+        // so describe that speaker instead of the normal ST persona.
+        const _speakAs = getActiveSpeakAs(char.avatar || char.name);
+
         // User's persona description
-        if (settings.ctxPersona === true) {
+        if (_speakAs) {
+            const saName = _speakAs.name.trim();
+            const saPersona = (_speakAs.persona || '').trim();
+            prompt += `\n\n<conversation_partner>\nIn this private conversation, the person ${name} is talking to is ${saName} — NOT ${getUserName()}. Treat ${saName} as a distinct character.`
+                + (saPersona ? `\n${saName}'s persona: ${expandTimeDateMacros(replaceMacros(saPersona))}` : '')
+                + `\n</conversation_partner>`;
+        } else if (settings.ctxPersona === true) {
             try {
                 const powerUser = SillyTavern.getContext().powerUserSettings || {};
                 const personaDescription = powerUser.persona_description || '';
@@ -2338,6 +2359,18 @@
         // Untethered-only: tethered mode uses the ST card as-is.
         if (!tethered && contextOverride) {
             prompt += contextOverride.buildContextOverridePrompt();
+        }
+
+        // ── 5c. SPEAK-AS SCENE FRAMING ───────────────────────────────────────────
+        // Optional in-person framing (editable per character) so a side scene with
+        // another character isn't treated as a text-message exchange.
+        if (_speakAs && _speakAs.framingOn) {
+            const framing = (_speakAs.framingText && _speakAs.framingText.trim())
+                ? _speakAs.framingText
+                : (settings.promptSpeakAsFraming || (window.EchoTextConfig.defaultSettings.promptSpeakAsFraming || ''));
+            if (framing) {
+                prompt += `\n\n<scene_framing>\n${expandTimeDateMacros(replaceMacros(framing))}\n</scene_framing>`;
+            }
         }
 
         // ── 6. VERBOSITY ─────────────────────────────────────────────────────────
@@ -2527,14 +2560,31 @@
         }
     }
 
-    function formatPrivateHistoryForInjection(history) {
+    function formatPrivateHistoryForInjection(history, charNameOverride) {
         if (!history || !history.length) return '';
-        const charName = getCharacterName();
-        const userName = getUserName();
+        const charName = charNameOverride || getCharacterName();
         return history.map(msg => {
-            const speaker = msg.is_user ? userName : (msg.name || charName);
+            const speaker = msg.is_user ? getDmMessageSpeaker(msg) : (msg.name || charName);
             return `${speaker}: ${msg.mes || ''}`;
         }).join('\n');
+    }
+
+    // Builds the "private conversation" block injected into the MAIN chat prompt.
+    // If anyone other than the normal {{user}} spoke in the DM (Speak As), the header
+    // names them and says the main user didn't witness it.
+    function buildReverseInjectionText(character, privateSlice) {
+        const charName = (character && character.name) || 'You';
+        const mainUser = getUserName();
+        const others = [];
+        privateSlice.forEach(m => {
+            if (!m.is_user) return;
+            const s = getDmMessageSpeaker(m);
+            if (s && s !== mainUser && !others.includes(s)) others.push(s);
+        });
+        const header = others.length
+            ? whisperT('reverseSide')(charName, others.join(', '), mainUser)
+            : whisperT('reverse')(charName);
+        return `${header}\n${formatPrivateHistoryForInjection(privateSlice, character && character.name)}]`;
     }
 
     function getCurrentTimeMacroString() {
@@ -2565,8 +2615,12 @@
     function replaceMacros(text) {
         if (!text) return text;
         const charName = getCharacterName();
-        const userName = getUserName();
-        return text.replace(/{{char}}/gi, charName).replace(/{{user}}/gi, userName);
+        // {{user}} is whoever the player is speaking as in this DM (Speak As), falling
+        // back to the normal ST persona name. {{main_user}} is always the ST persona.
+        return text
+            .replace(/{{char}}/gi, charName)
+            .replace(/{{main_user}}/gi, () => getUserName())
+            .replace(/{{user}}/gi, () => getDmUserName());
     }
 
 
@@ -2991,7 +3045,7 @@
 
         let rawPrompt = '';
         history.forEach(msg => {
-            rawPrompt += `${msg.is_user ? getUserName() : getCharacterName()}: ${resolveHistoryMessageText(msg)}\n`;
+            rawPrompt += `${msg.is_user ? getDmMessageSpeaker(msg) : getCharacterName()}: ${resolveHistoryMessageText(msg)}\n`;
         });
         rawPrompt += `${getCharacterName()}:`;
 
@@ -3036,10 +3090,9 @@
         });
 
         const charName = (char && char.name) || getCharacterName();
-        const userName = getUserName();
         let rawPrompt = '';
         history.forEach(msg => {
-            rawPrompt += `${msg.is_user ? userName : charName}: ${resolveHistoryMessageText(msg)}\n`;
+            rawPrompt += `${msg.is_user ? getDmMessageSpeaker(msg) : charName}: ${resolveHistoryMessageText(msg)}\n`;
         });
         rawPrompt += `${charName}:`;
 
@@ -4802,6 +4855,11 @@
                             <span>${escapeHtml(whisperT('menuScene'))}</span>
                             <span class="et-overflow-ctx-badge" id="et-overflow-scene-badge" style="display:none"></span>
                         </div>
+                        <div class="et-overflow-menu-item" id="et-overflow-speakas" style="display:none">
+                            <i class="fa-solid fa-masks-theater"></i>
+                            <span>${escapeHtml(whisperT('menuSpeakAs'))}</span>
+                            <span class="et-overflow-ctx-badge" id="et-overflow-speakas-badge" style="display:none"></span>
+                        </div>
                         <div class="et-overflow-menu-item" id="et-overflow-gallery" style="display:none">
                             <i class="fa-regular fa-images"></i>
                             <span>Gallery</span>
@@ -4830,7 +4888,7 @@
 
             <div class="et-input-bar">
                 <div class="et-input-wrap">
-                    <textarea class="et-input" id="et-input" placeholder="${inCombine ? `Message all: ${charName}...` : (hasChar ? `Text ${charName}...` : 'Text a character...')}" rows="1"${hasChar ? '' : ' disabled'}></textarea>
+                    <textarea class="et-input" id="et-input" placeholder="${inCombine ? `Message all: ${charName}...` : (hasChar ? getDmInputPlaceholder(charName) : 'Text a character...')}" rows="1"${hasChar ? '' : ' disabled'}></textarea>
                 </div>
                 <button class="et-send-btn" id="et-send-btn" title="Send message"${hasChar ? '' : ' disabled'}>
                     <i class="fa-solid fa-paper-plane"></i>
@@ -5053,6 +5111,12 @@
             openSceneDirectivePopup();
         });
 
+        jQuery('#et-overflow-speakas').on('click', (e) => {
+            e.stopPropagation();
+            closeOverflowMenu();
+            openSpeakAsPopup();
+        });
+
         jQuery(document).on('click.et-overflow', function (e) {
             if (!jQuery(e.target).closest('#et-overflow-btn, #et-overflow-menu').length) {
                 closeOverflowMenu();
@@ -5266,9 +5330,11 @@
         processMessageEmotion(text, true);
 
         const history = getChatHistory();
+        const _speakAsNow = getActiveSpeakAs();
         const userMsg = {
             is_user: true,
             mes: text,
+            ...(_speakAsNow ? { speaker: _speakAsNow.name.trim() } : {}),
             send_date: Date.now(),
             meta: {
                 receipt: {
@@ -5587,6 +5653,261 @@
     function updateEmotionIndicator() {
         if (emotionSystem) emotionSystem.updateEmotionIndicator();
         if (panelOpen && isTetheredMode()) updatePanelStatusRow();
+    }
+
+    // ── WhisperChat: Speak As ────────────────────────────────────────────────
+    // Lets the player talk in a character's DM as someone OTHER than {{user}} —
+    // e.g. playing Natalie in a side chat with Emma while the main chat is John↔Emma.
+    // Config is stored per DM character in settings.speakAsByCharacter[charKey]:
+    //   { enabled, name, persona, framingOn, framingText }
+    // Each user message sent while active is stamped with msg.speaker so history
+    // labels stay correct even after the speaker is changed or switched off.
+
+    function getSpeakAsConfig(charKey) {
+        const key = charKey || getCharacterKey();
+        const map = settings.speakAsByCharacter;
+        return (key && map && typeof map === 'object') ? (map[key] || null) : null;
+    }
+
+    // Returns the config only when Speak As is on and has a usable name.
+    function getActiveSpeakAs(charKey) {
+        if (isCombinedGroupMode()) return null;
+        const cfg = getSpeakAsConfig(charKey);
+        return (cfg && cfg.enabled && typeof cfg.name === 'string' && cfg.name.trim()) ? cfg : null;
+    }
+
+    // Who the player currently is in this DM: the Speak-As name, else the ST persona.
+    function getDmUserName(charKey) {
+        const sa = getActiveSpeakAs(charKey);
+        return sa ? sa.name.trim() : getUserName();
+    }
+
+    // Label for a stored user-side DM message (falls back to the ST persona).
+    function getDmMessageSpeaker(msg) {
+        return (msg && msg.speaker) ? msg.speaker : getUserName();
+    }
+
+    function getDmInputPlaceholder(charName) {
+        const sa = getActiveSpeakAs();
+        return sa ? `Text ${charName} as ${sa.name.trim()}...` : `Text ${charName}...`;
+    }
+
+    function updateSpeakAsBadge() {
+        const active = !!getActiveSpeakAs();
+        jQuery('#et-overflow-speakas-badge').toggle(active).text(active ? '●' : '');
+    }
+
+    // Names that exist in the main chat (message roles), in any DM history (Speak-As
+    // stamps) and in previously confirmed Speak-As entries. Used for autocomplete and
+    // to catch near-miss spellings that would silently invent a new character.
+    function collectKnownNames() {
+        const seen = new Map();
+        const add = (n) => {
+            if (typeof n !== 'string') return;
+            const t = n.replace(/\s+/g, ' ').trim();
+            if (!t) return;
+            const k = t.toLowerCase();
+            if (!seen.has(k)) seen.set(k, t);
+        };
+        try {
+            const ctx = SillyTavern.getContext();
+            add(ctx.name1);
+            (Array.isArray(ctx.chat) ? ctx.chat : []).forEach(m => { if (m) add(m.name); });
+        } catch (e) { /* ignore */ }
+        const cur = getCurrentCharacter();
+        if (cur) add(cur.name);
+        [settings.chatHistory, settings.untetheredHistory].forEach(store => {
+            if (!store || typeof store !== 'object') return;
+            Object.values(store).forEach(h => {
+                if (Array.isArray(h)) h.forEach(m => { if (m && m.is_user) add(m.speaker); });
+            });
+        });
+        (Array.isArray(settings.speakAsKnownNames) ? settings.speakAsKnownNames : []).forEach(add);
+        Object.values(settings.speakAsByCharacter || {}).forEach(c => { if (c) add(c.name); });
+        return Array.from(seen.values()).sort((a, b) => a.localeCompare(b));
+    }
+
+    function editDistance(a, b) {
+        const m = a.length, n = b.length;
+        if (!m) return n;
+        if (!n) return m;
+        let prev = Array.from({ length: n + 1 }, (_, j) => j);
+        for (let i = 1; i <= m; i++) {
+            const cur = [i];
+            for (let j = 1; j <= n; j++) {
+                cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+            }
+            prev = cur;
+        }
+        return prev[n];
+    }
+
+    // kind: 'exact' (case-insensitive hit → use canonical casing), 'near' (one or two
+    // characters off a known name), or 'new'.
+    function matchKnownName(input, known) {
+        const t = String(input || '').replace(/\s+/g, ' ').trim();
+        const lc = t.toLowerCase();
+        if (!t) return { kind: 'empty', name: '' };
+        const exact = known.find(n => n.toLowerCase() === lc);
+        if (exact) return { kind: 'exact', name: exact };
+        let best = null, bestD = Infinity;
+        known.forEach(n => {
+            const nl = n.toLowerCase();
+            const shorter = Math.min(nl.length, lc.length);
+            const limit = shorter >= 8 ? 2 : (shorter >= 3 ? 1 : 0);
+            if (!limit) return;
+            const d = editDistance(lc, nl);
+            if (d <= limit && d < bestD) { best = n; bestD = d; }
+        });
+        return best ? { kind: 'near', name: best } : { kind: 'new', name: t };
+    }
+
+    function closeSpeakAsPopup() {
+        jQuery('#et-speakas-popup').remove();
+    }
+
+    function openSpeakAsPopup() {
+        closeSpeakAsPopup();
+        const charKey = getCharacterKey();
+        if (!charKey) return;
+
+        const charName = getCharacterName();
+        const cfg = getSpeakAsConfig(charKey) || {};
+        const globalFraming = settings.promptSpeakAsFraming
+            || window.EchoTextConfig.defaultSettings.promptSpeakAsFraming || '';
+        const framingValue = (cfg.framingText && cfg.framingText.trim()) ? cfg.framingText : globalFraming;
+        const known = collectKnownNames();
+
+        const fieldCss = 'width:100%; box-sizing:border-box; border-radius:10px; border:1px solid rgba(255,255,255,0.15); background:rgba(0,0,0,0.25); color:inherit; padding:8px; font-family:inherit; font-size:13px;';
+        const btnCss = 'padding:6px 12px; border-radius:8px; border:1px solid rgba(255,255,255,0.15); background:transparent; color:inherit; cursor:pointer;';
+        const labelCss = 'display:block; font-size:12px; opacity:0.75; margin:10px 0 4px;';
+
+        const html = `
+        <div id="et-speakas-popup" style="position:absolute; z-index:40; width:min(360px,calc(100% - 24px)); max-height:calc(100% - 140px); overflow-y:auto; background:var(--et-bg,#1e1e22); color:var(--et-text,#eee); border:1px solid rgba(255,255,255,0.14); border-radius:14px; box-shadow:0 12px 40px rgba(0,0,0,0.55); padding:14px; box-sizing:border-box;">
+            <div style="display:flex; align-items:center; gap:8px; font-weight:600; margin-bottom:8px;">
+                <i class="fa-solid fa-masks-theater"></i><span style="flex:1;">${escapeHtml(whisperT('speakAsTitle'))} · ${escapeHtml(charName)}</span>
+                <i class="fa-solid fa-xmark" id="et-speakas-close" style="cursor:pointer; opacity:0.7; padding:4px;"></i>
+            </div>
+            <div style="font-size:12px; opacity:0.7; line-height:1.4; margin-bottom:8px;">Talk to ${escapeHtml(charName)} in this chat as someone else (e.g. another character in the scene). ${escapeHtml(charName)} still remembers the main chat, and the main chat can see what was said here.</div>
+            <label style="display:flex; align-items:center; gap:8px; font-size:13px; cursor:pointer;">
+                <input type="checkbox" id="et-speakas-enabled" ${cfg.enabled ? 'checked' : ''}> Speak as someone else in this chat
+            </label>
+            <label style="${labelCss}" for="et-speakas-name">Name</label>
+            <input type="text" id="et-speakas-name" list="et-speakas-names" autocomplete="off" value="${escapeHtml(cfg.name || '')}" placeholder="e.g. Natalie" style="${fieldCss}">
+            <datalist id="et-speakas-names">${known.map(n => `<option value="${escapeHtml(n)}"></option>`).join('')}</datalist>
+            <div id="et-speakas-hint" style="font-size:12px; line-height:1.4; margin-top:4px; min-height:16px;"></div>
+            <label style="${labelCss}" for="et-speakas-persona">Persona (optional)</label>
+            <textarea id="et-speakas-persona" rows="3" placeholder="Who this person is, how they relate to ${escapeHtml(charName)}…" style="${fieldCss} resize:vertical;">${escapeHtml(cfg.persona || '')}</textarea>
+            <label style="display:flex; align-items:center; gap:8px; font-size:13px; cursor:pointer; margin-top:12px;">
+                <input type="checkbox" id="et-speakas-framing-on" ${cfg.framingOn ? 'checked' : ''}> In-person scene framing (not texting)
+            </label>
+            <div id="et-speakas-framing-wrap" style="display:${cfg.framingOn ? 'block' : 'none'};">
+                <label style="${labelCss}" for="et-speakas-framing">Framing instructions</label>
+                <textarea id="et-speakas-framing" rows="6" style="${fieldCss} resize:vertical;">${escapeHtml(framingValue)}</textarea>
+                <div style="font-size:11px; opacity:0.6; margin-top:4px;">Macros: {{char}} = ${escapeHtml(charName)}, {{user}} = the name above, {{main_user}} = your normal persona.</div>
+                <button id="et-speakas-framing-reset" type="button" style="${btnCss} margin-top:6px; font-size:12px;">Reset to default</button>
+            </div>
+            <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:14px;">
+                <button id="et-speakas-cancel" type="button" style="${btnCss}">Cancel</button>
+                <button id="et-speakas-save" type="button" style="padding:6px 12px; border-radius:8px; border:none; background:var(--et-accent,#0a84ff); color:#fff; cursor:pointer;">Save</button>
+            </div>
+        </div>`;
+
+        jQuery('#et-panel').append(html);
+
+        // Centre horizontally; sit just under the header (panel-relative).
+        const panelEl = document.getElementById('et-panel');
+        const popup = jQuery('#et-speakas-popup');
+        if (panelEl && popup.length) {
+            const pw = popup.outerWidth() || 340;
+            popup.css({ top: '72px', left: `${Math.max(8, Math.round((panelEl.getBoundingClientRect().width - pw) / 2))}px` });
+        }
+
+        const nameVal = () => String(jQuery('#et-speakas-name').val() || '').replace(/\s+/g, ' ').trim();
+        const hintEl = jQuery('#et-speakas-hint');
+
+        // Live hint while typing: existing name / near-miss suggestion / new name.
+        const renderHint = () => {
+            const m = matchKnownName(nameVal(), known);
+            if (m.kind === 'empty') { hintEl.html(''); return m; }
+            if (m.kind === 'exact') {
+                hintEl.html(`<span style="color:#6fcf97;">✓ Existing name</span>`);
+            } else if (m.kind === 'near') {
+                hintEl.html(`<span style="color:#f2c94c;">Looks close to <a href="#" class="et-speakas-use" data-name="${escapeHtml(m.name)}" style="color:inherit; text-decoration:underline;">${escapeHtml(m.name)}</a> — typo?</span>`);
+            } else {
+                hintEl.html(`<span style="opacity:0.7;">New name — will be added to the known list</span>`);
+            }
+            return m;
+        };
+        renderHint();
+
+        jQuery('#et-speakas-name').on('input', renderHint);
+        hintEl.on('click', '.et-speakas-use', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            jQuery('#et-speakas-name').val(jQuery(e.currentTarget).data('name'));
+            renderHint();
+        });
+        jQuery('#et-speakas-framing-on').on('change', function () {
+            jQuery('#et-speakas-framing-wrap').toggle(this.checked);
+        });
+        jQuery('#et-speakas-framing-reset').on('click', (e) => {
+            e.stopPropagation();
+            jQuery('#et-speakas-framing').val(globalFraming);
+        });
+
+        const commit = (finalName) => {
+            const framingRaw = String(jQuery('#et-speakas-framing').val() || '');
+            const customised = framingRaw.trim() && framingRaw.trim() !== globalFraming.trim();
+            if (!settings.speakAsByCharacter || typeof settings.speakAsByCharacter !== 'object') settings.speakAsByCharacter = {};
+            settings.speakAsByCharacter[charKey] = {
+                enabled: jQuery('#et-speakas-enabled').is(':checked'),
+                name: finalName,
+                persona: String(jQuery('#et-speakas-persona').val() || '').trim(),
+                framingOn: jQuery('#et-speakas-framing-on').is(':checked'),
+                framingText: customised ? framingRaw : ''
+            };
+            if (finalName) {
+                if (!Array.isArray(settings.speakAsKnownNames)) settings.speakAsKnownNames = [];
+                if (!settings.speakAsKnownNames.some(n => String(n).toLowerCase() === finalName.toLowerCase())) {
+                    settings.speakAsKnownNames.push(finalName);
+                }
+            }
+            saveSettings();
+            updateSpeakAsBadge();
+            jQuery('#et-input').attr('placeholder', getDmInputPlaceholder(getCharacterName()));
+            closeSpeakAsPopup();
+        };
+
+        jQuery('#et-speakas-save').on('click', (e) => {
+            e.stopPropagation();
+            const enabled = jQuery('#et-speakas-enabled').is(':checked');
+            const typed = nameVal();
+            if (!enabled) { commit(typed); return; }
+            if (!typed) { toastr.warning('Enter a name to speak as.'); return; }
+            if (typed.toLowerCase() === String(charName).toLowerCase()) {
+                toastr.warning(`You can't speak as ${charName} in their own chat.`);
+                return;
+            }
+            const m = matchKnownName(typed, known);
+            if (m.kind === 'near') {
+                // Don't silently invent a new character — make the player choose.
+                hintEl.html(`<span style="color:#f2c94c;">“${escapeHtml(typed)}” is very close to the existing name “${escapeHtml(m.name)}”.</span>
+                    <div style="display:flex; gap:8px; margin-top:6px;">
+                        <button type="button" class="et-speakas-choose" data-name="${escapeHtml(m.name)}" style="${btnCss}">Use “${escapeHtml(m.name)}”</button>
+                        <button type="button" class="et-speakas-choose" data-name="${escapeHtml(typed)}" style="${btnCss}">Keep “${escapeHtml(typed)}” (new)</button>
+                    </div>`);
+                return;
+            }
+            commit(m.name);
+        });
+        hintEl.on('click', '.et-speakas-choose', (e) => {
+            e.stopPropagation();
+            commit(String(jQuery(e.currentTarget).data('name')));
+        });
+
+        jQuery('#et-speakas-close, #et-speakas-cancel').on('click', (e) => { e.stopPropagation(); closeSpeakAsPopup(); });
+        jQuery('#et-speakas-popup').on('click', (e) => e.stopPropagation());
     }
 
     // ── WhisperChat: Scene Direction ─────────────────────────────────────────
@@ -7745,15 +8066,14 @@
                 // ── Reverse injection: this member's private history (per-character) ──
                 try {
                     const charKey = character && (character.avatar || character.name);
-                    const privateHistory = (settings.reverseInjection && charKey && groupId && groupManager)
+                    const speakAsOn = !!(charKey && getActiveSpeakAs(charKey));
+                    const privateHistory = ((settings.reverseInjection || speakAsOn) && charKey && groupId && groupManager)
                         ? groupManager.getGroupChatHistory(groupId, charKey, false)
                         : null;
-                    const summary = (privateHistory && privateHistory.length)
-                        ? formatPrivateHistoryForInjection(privateHistory.slice(-10))
-                        : '';
-                    if (summary) {
+                    const slice = (privateHistory && privateHistory.length) ? privateHistory.slice(-10) : [];
+                    if (slice.length) {
                         const charName = (character && character.name) || 'You';
-                        const text = `${whisperT('reverse')(charName)}\n${summary}]`;
+                        const text = buildReverseInjectionText(character, slice);
                         // position 0 = IN_PROMPT (story/system region), depth 0, role defaults to SYSTEM.
                         ctx.setExtensionPrompt(WHISPER_INJECT_KEY, text, 0, 0);
                         log(`[WhisperChat] reverse-inject for ${charName}: ${privateHistory.slice(-10).length} private msgs`);
@@ -7781,6 +8101,48 @@
                 }
             };
             context.eventSource.on(context.event_types.GROUP_MEMBER_DRAFTED, _onGroupMemberDrafted);
+        }
+
+        // WhisperChat: reverse injection for SOLO main chats. GROUP_MEMBER_DRAFTED only
+        // fires in group chats, so a normal one-on-one main chat would never see the
+        // DM. GENERATION_STARTED fires at the top of Generate(), before the prompt is
+        // assembled, so an extension prompt set here is included. Group generations
+        // are skipped (the group path above handles them).
+        if (context.event_types.GENERATION_STARTED) {
+            _onGenerationStarted = function (type) {
+                try {
+                    const ctx = SillyTavern.getContext();
+                    if (ctx.groupId != null) return;
+                    ctx.setExtensionPrompt(WHISPER_INJECT_KEY, '');
+                    if (type === 'quiet') return; // background generations (summaries etc.)
+                    const character = ctx.characters && ctx.characters[ctx.characterId];
+                    if (!character) return;
+                    const charKey = character.avatar || character.name;
+                    if (!charKey) return;
+                    if (!(settings.reverseInjection || getActiveSpeakAs(charKey))) return;
+                    const history = settings.chatHistory && settings.chatHistory[charKey];
+                    const slice = Array.isArray(history) ? history.slice(-10) : [];
+                    if (!slice.length) return;
+                    ctx.setExtensionPrompt(WHISPER_INJECT_KEY, buildReverseInjectionText(character, slice), 0, 0);
+                    log(`[WhisperChat] solo reverse-inject for ${character.name}: ${slice.length} private msgs`);
+                } catch (e) {
+                    error('[WhisperChat] solo reverse injection failed:', e);
+                }
+            };
+            context.eventSource.on(context.event_types.GENERATION_STARTED, _onGenerationStarted);
+
+            _onGenerationFinished = function () {
+                try {
+                    const ctx = SillyTavern.getContext();
+                    if (ctx.groupId == null) ctx.setExtensionPrompt(WHISPER_INJECT_KEY, '');
+                } catch (e) { /* ignore */ }
+            };
+            if (context.event_types.GENERATION_ENDED) {
+                context.eventSource.on(context.event_types.GENERATION_ENDED, _onGenerationFinished);
+            }
+            if (context.event_types.GENERATION_STOPPED) {
+                context.eventSource.on(context.event_types.GENERATION_STOPPED, _onGenerationFinished);
+            }
         }
 
         // Clear the WhisperChat extension prompts once the group turn ends so they
@@ -7843,6 +8205,15 @@
             if (_onGroupWrapperFinished && context.event_types.GROUP_WRAPPER_FINISHED) {
                 context.eventSource.removeListener(context.event_types.GROUP_WRAPPER_FINISHED, _onGroupWrapperFinished);
                 _onGroupWrapperFinished = null;
+            }
+            if (_onGenerationStarted && context.event_types.GENERATION_STARTED) {
+                context.eventSource.removeListener(context.event_types.GENERATION_STARTED, _onGenerationStarted);
+                _onGenerationStarted = null;
+            }
+            if (_onGenerationFinished) {
+                if (context.event_types.GENERATION_ENDED) context.eventSource.removeListener(context.event_types.GENERATION_ENDED, _onGenerationFinished);
+                if (context.event_types.GENERATION_STOPPED) context.eventSource.removeListener(context.event_types.GENERATION_STOPPED, _onGenerationFinished);
+                _onGenerationFinished = null;
             }
             try { context.setExtensionPrompt(WHISPER_INJECT_KEY, ''); } catch (e) { /* ignore */ }
             if (stContextEmotion && typeof stContextEmotion.unbindSTEvents === 'function') {
